@@ -1335,6 +1335,23 @@
         <button class="act" id="formUndoBtn" title="Retour en arrière" style="font-size:11px;padding:5px 8px;flex:0 0 34px;">↩</button>
       </div>
     </div>
+    <div class="grand-total-box" id="repelBox">
+      <div class="label">repel trick</div>
+      <div class="value" id="repelUsedValue">0</div>
+      <div class="sub">repels utilisés · <span id="repelEncSub" style="color:var(--number);">0 depuis le dernier</span></div>
+      <div class="sub" id="repelPitySub">min — · max —</div>
+      <div class="sub" id="repelLastSub">dernier : —</div>
+      <div class="sub" id="repelRateSub">taux — · moyenne —</div>
+      <div style="display:flex;gap:6px;margin-top:7px;">
+        <button class="act primary" id="repelUseBtn" title="Un repel utilisé (raccourci : touche R)" style="font-size:11px;padding:5px 8px;flex:1;">+1 repel</button>
+        <button class="act" id="repelFoundBtn" title="Un Pokémon est apparu : termine la série de repels (raccourci : touche P)" style="font-size:11px;padding:5px 8px;flex:1;">Pokémon croisé</button>
+        <button class="act" id="repelUndoBtn" title="Annuler la dernière action repel" style="font-size:11px;padding:5px 8px;flex:0 0 34px;">↩</button>
+      </div>
+      <label class="win-toggle" title="Quand le tracker compte une rencontre (détection auto ou touche E), la série de repels en cours se termine toute seule." style="margin:7px 0 0;font-size:10.5px;">
+        <input type="checkbox" id="repelAutoLinkToggle">
+        Rencontre comptée = Pokémon croisé
+      </label>
+    </div>
     <div class="grand-total-box">
       <div class="label">total all-time</div>
       <div class="value" id="grandTotalValue">0</div>
@@ -1479,6 +1496,9 @@ let state = { grandTotal: 0, activeHuntId: null, activePokemonId: null, hunts: [
   formTracker: { total:0, pityCurrent:0, pityMin:0, pityMax:0, pityLast:0, pityHits:0 },
   formShape: 'Summer',
   formEventActive: true,
+  repelTracker: { total:0, used:0, pityCurrent:0, pityMin:0, pityMax:0, pityLast:0, pityHits:0 },
+  repelHistory: [],
+  repelAutoLink: true,
   encounterLog: [],
   ivHistory: [],
   bossCooldowns: {},
@@ -2241,6 +2261,19 @@ function getBestMatchingPokemonName(detectedName, threshold = 0.75) {
   if (highestScore >= threshold && bestMatch) {
     return bestMatch.charAt(0).toUpperCase() + bestMatch.slice(1);
   }
+
+  // Formes cosmétiques que PokeAPI ne liste pas comme Pokémon à part : "Burmy-Sandy", "Burmy-Trash",
+  // "Shellos-East", "Vivillon-Polar", "Unown-A"... Le jeu écrit "Espèce-Forme" : si le début est
+  // une espèce connue (nom exact), on compte l'espèce.
+  const parts = cleanDetected.replace(/['’`.]/g, '').split(/[\s-]+/).filter(Boolean);
+  if (parts.length >= 2){
+    for (let n = parts.length - 1; n >= 1; n--){
+      const head = parts.slice(0, n).join('-');
+      if (head.length < 4) continue;
+      const hit = globalPokemonDatabase.find(p => p.name === head);
+      if (hit) return hit.name.charAt(0).toUpperCase() + hit.name.slice(1);
+    }
+  }
   return null;
 }
 
@@ -2534,6 +2567,164 @@ let ocrWorker = null;
 let ocrBusy = false;
 let lastOcrText = "";
 let lastDetectedPokemonId = null;
+// Anti double-comptage : un combat n'est compté qu'UNE fois. Le texte « Wild X » reste affiché pendant tout le combat ;
+// l'OCR peut le lire de travers 1-2 fois (« Hariyama » / « Hariyama i », « Wiid »...) sans que le combat soit fini.
+// Le combat n'est donc considéré comme terminé qu'après plusieurs lectures SANS ce texte, sur au moins 4 s.
+const BATTLE_END_MISSES = 2, BATTLE_END_MIN_MS = 2000;
+// Un AUTRE Pokémon lu pendant un combat déjà compté = nouveau combat enchaîné vite, s'il est lu 2 fois de suite (pas un simple scintillement de l'OCR).
+let otherSeenId = null, otherSeenCount = 0;
+let ocrMissCount = 0, ocrFirstMissAt = 0;
+// --- Verrou "un combat = un comptage", basé sur les PIXELS (pas sur l'OCR) ---
+// Dès qu'un « Wild X » est compté, on mémorise une empreinte de la zone surveillée (l'en-tête « Onrio VS. Wild X »).
+// Tant que cette zone ressemble à l'empreinte, c'est le même combat : l'OCR est suspendu et rien n'est compté.
+// Le tracker ne se réarme que quand l'en-tête a DISPARU (zone différente de l'empreinte, plusieurs échantillons de suite).
+const SIG_W = 64, SIG_H = 16;          // empreinte : 64x16 pixels en niveaux de gris
+const SIG_PIXEL_DELTA = 60;            // un pixel "a changé" s'il varie de plus de 60 (sur 255)
+const SIG_GONE_SAMPLES = 4;            // 4 échantillons de suite (~1 s) avec l'en-tête absent -> combat terminé
+let battleLocked = false, battleRefSig = null, battleRefTextFrac = 0, battleGoneCount = 0, battleLockedAt = 0, battleLockedName = '';
+let lastHeaderChangedFrac = 0;
+let sigCanvas = null;
+function captureHeaderSignature(reg){
+  reg = reg || region;
+  const video = document.getElementById('captureVideo');
+  if(!video || !reg || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return null;
+  if(!sigCanvas){ sigCanvas = document.createElement('canvas'); sigCanvas.width = SIG_W; sigCanvas.height = SIG_H; }
+  const ctx = sigCanvas.getContext('2d', { willReadFrequently:true });
+  const fw = video.videoWidth, fh = video.videoHeight;
+  try{
+    ctx.drawImage(video, Math.max(0, reg.x*fw), Math.max(0, reg.y*fh), Math.max(2, reg.w*fw), Math.max(2, reg.h*fh), 0, 0, SIG_W, SIG_H);
+    const d = ctx.getImageData(0, 0, SIG_W, SIG_H).data;
+    const sig = new Uint8Array(SIG_W*SIG_H);
+    for(let i=0, j=0; i<d.length; i+=4, j++) sig[j] = Math.round(d[i]*0.299 + d[i+1]*0.587 + d[i+2]*0.114);
+    return sig;
+  }catch(e){ return null; }
+}
+function sigChangedFraction(a, b){
+  let n = 0;
+  for(let i=0; i<a.length; i++) if(Math.abs(a[i]-b[i]) > SIG_PIXEL_DELTA) n++;
+  return n / a.length;
+}
+// Part de pixels "texte" de l'empreinte (pixels nettement plus clairs que le fond) : sert à régler le seuil d'absence.
+function sigTextFraction(sig){
+  const sorted = Array.from(sig).sort((x,y)=>x-y);
+  const med = sorted[Math.floor(sorted.length/2)];
+  let n = 0; for(const v of sig) if(v > med + SIG_PIXEL_DELTA) n++;
+  return n / sig.length;
+}
+function lockBattle(name){
+  const sig = captureHeaderSignature();
+  if(!sig) return false;          // pas d'image exploitable : on retombe sur la logique OCR (battleCounted)
+  battleLocked = true; battleRefSig = sig; battleRefTextFrac = sigTextFraction(sig);
+  battleGoneCount = 0; battleLockedAt = Date.now(); battleLockedName = name || '';
+  return true;
+}
+function unlockBattle(){
+  battleLocked = false; battleRefSig = null; battleGoneCount = 0;
+  battleCounted = false; lastDetectedPokemonId = null; lastDetectedName = null; otherSeenId = null; otherSeenCount = 0; ocrMissCount = 0;
+  const st = document.getElementById('captureStatus');
+  if(st) st.textContent = 'combat terminé — en attente du prochain « Wild »';
+}
+// Appelé toutes les 250 ms tant qu'un combat est verrouillé (aucun OCR, juste une comparaison de pixels).
+function sampleBattlePresence(){
+  if(!battleLocked || !battleRefSig) return;
+  const cur = captureHeaderSignature();
+  if(!cur) return;                // flux momentanément indisponible : on ne change rien
+  const changed = sigChangedFraction(battleRefSig, cur);
+  lastHeaderChangedFrac = changed;
+  const goneThreshold = Math.max(0.03, battleRefTextFrac * 0.5);
+  if(changed > goneThreshold) battleGoneCount++; else battleGoneCount = 0;
+  if(battleGoneCount >= SIG_GONE_SAMPLES) unlockBattle();
+}
+// ---------- Zone « fenêtre repel » ----------
+// Une 2e zone d'écran, tracée à part, surveille la petite fenêtre qui propose de réactiver un repel.
+// Quand le mot-clé (« repel » par défaut) y est lu, +1 repel est compté (une seule fois par fenêtre :
+// même verrou par pixels que pour les combats), pendant que la détection des combats continue en parallèle.
+let repelRegion = null;
+try{ const r = JSON.parse(localStorage.getItem('ht-repel-region') || 'null'); if(r && [r.x,r.y,r.w,r.h].every(v => typeof v === 'number' && v >= 0 && v <= 1) && r.w > 0.01 && r.h > 0.01) repelRegion = r; }catch(e){}
+let repelKeyword = 'expired';   // message réel : « Repel Expired »
+try{ const k = localStorage.getItem('ht-repel-keyword'); if(k && k.trim() && k.trim().toLowerCase() !== 'repel') repelKeyword = k.trim(); }catch(e){}
+let selectRepelMode = false;
+let repelLocked = false, repelRefSig = null, repelRefTextFrac = 0, repelGoneCount = 0, nextRepelOcrAt = 0, lastRepelOcrText = '', repelLastScanSig = null;
+function repelPopupMatches(text){
+  const kw = normalizeText(repelKeyword || 'expired');
+  if(!kw) return false;
+  const t = normalizeText(text);
+  if(t.includes(kw)) return true;
+  const words = t.split(' ').filter(w => w.length >= 3);
+  const kws = kw.split(' ').filter(Boolean);
+  return kws.length > 0 && kws.every(k => words.some(w => calculateSimilarity(w, k) >= 0.8));   // « repe1 », « reppel »...
+}
+// Image de la zone repel pour l'OCR : niveaux de gris agrandis x3, inversés si le fond est sombre (texte clair).
+function captureRepelCanvas(){
+  const video = document.getElementById('captureVideo');
+  if(!video || !repelRegion || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return null;
+  const fw = video.videoWidth, fh = video.videoHeight;
+  const sx = Math.max(0, repelRegion.x*fw), sy = Math.max(0, repelRegion.y*fh);
+  const sw = Math.min(fw - sx, repelRegion.w*fw), sh = Math.min(fh - sy, repelRegion.h*fh);
+  if(sw < 10 || sh < 10) return null;
+  const scale = Math.min(3, 1800 / sw);
+  const c = document.createElement('canvas');
+  c.width = Math.round(sw*scale); c.height = Math.round(sh*scale);
+  const ctx = c.getContext('2d', { willReadFrequently:true });
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(video, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  const img = ctx.getImageData(0, 0, c.width, c.height);
+  let sum = 0;
+  for(let i=0; i<img.data.length; i+=4){
+    const l = img.data[i]*0.299 + img.data[i+1]*0.587 + img.data[i+2]*0.114;
+    img.data[i] = img.data[i+1] = img.data[i+2] = l; sum += l;
+  }
+  const invert = (sum / (img.data.length/4)) < 110;
+  if(invert) for(let i=0; i<img.data.length; i+=4){ const v = 255 - img.data[i]; img.data[i] = img.data[i+1] = img.data[i+2] = v; }
+  ctx.putImageData(img, 0, 0);
+  return c;
+}
+async function scanRepelCanvas(canvas){
+  if(ocrBusy || !autoDetectOn || !repelRegion || !canvas) return;
+  ocrBusy = true;
+  let worker = null;
+  try{
+    worker = await initOcr();
+    await worker.setParameters({ tessedit_pageseg_mode:'6' });     // bloc de texte (la fenêtre a plusieurs lignes)
+    const result = await worker.recognize(canvas);
+    const text = cleanOcrText(result.data?.text || '');
+    lastRepelOcrText = text;
+    if(repelPopupMatches(text) && !repelLocked){
+      lockRepel();                                   // empreinte AVANT le rendu qui recrée la vidéo
+      if(repelActiveConsumed){ repelActiveConsumed = false; showToast('Repel expiré — déjà compté avec le Pokémon croisé', null); }
+      else { repelUse(); showToast('Repel Expired détecté — +1 repel', repelUndo); }
+    }
+  }catch(err){ /* OCR indisponible : on réessaiera au prochain passage */ }
+  finally{
+    try{ if(worker) await worker.setParameters({ tessedit_pageseg_mode:'7' }); }catch(e){}
+    ocrBusy = false;
+  }
+}
+function lockRepel(){
+  const sig = captureHeaderSignature(repelRegion);
+  if(!sig) return false;
+  repelLocked = true; repelRefSig = sig; repelRefTextFrac = sigTextFraction(sig); repelGoneCount = 0;
+  return true;
+}
+function unlockRepel(){ repelLocked = false; repelRefSig = null; repelGoneCount = 0; repelLastScanSig = null; }
+function sampleRepelPresence(){
+  if(!repelLocked || !repelRefSig) return;
+  const cur = captureHeaderSignature(repelRegion);
+  if(!cur) return;
+  const changed = sigChangedFraction(repelRefSig, cur);
+  if(changed > Math.max(0.03, repelRefTextFrac * 0.5)) repelGoneCount++; else repelGoneCount = 0;
+  if(repelGoneCount >= SIG_GONE_SAMPLES) unlockRepel();       // la fenêtre a disparu : prête pour la suivante
+}
+let nextBattleSampleAt = 0, repelScanTries = 0;
+let battleCounted = false;   // vrai dès qu'un combat a été compté : plus aucun comptage auto tant qu'il n'est pas fini
+function noteOcrMiss(){
+  const now = Date.now();
+  if(!ocrMissCount) ocrFirstMissAt = now;
+  ocrMissCount++;
+  if(ocrMissCount >= BATTLE_END_MISSES && now - ocrFirstMissAt >= BATTLE_END_MIN_MS){
+    lastDetectedPokemonId = null; lastDetectedName = null; battleCounted = false; otherSeenId = null; otherSeenCount = 0;
+  }
+}
 let lastDetectedName = null;
 let pendingUnknownName = null;
 let captureTrack = null;
@@ -2591,6 +2782,12 @@ function normalizeState(){
     pityHits: Number(t && t.pityHits) || 0
   });
   state.shinyTracker = normTracker(state.shinyTracker);
+  {
+    const rt = state.repelTracker || {};
+    state.repelTracker = Object.assign(normTracker(rt), { used: Math.max(0, Number(rt.used) || 0) });
+    state.repelHistory = Array.isArray(state.repelHistory) ? state.repelHistory.slice(-300) : [];
+    state.repelAutoLink = state.repelAutoLink !== false;
+  }
 
   state.formShape = FORM_SHAPES.includes(state.formShape) ? state.formShape : 'Summer';
   // Par defaut actif, pour ne rien changer au comportement existant tant que
@@ -2960,7 +3157,7 @@ function renderEncounterGaps(h){
   const rows = log.slice(-25).reverse().map(x => {
     if(x.undo) return `<div style="display:flex;gap:10px;color:var(--text-dim);"><span style="width:62px;">${new Date(x.t).toLocaleTimeString('fr-FR')}</span><span>↩ annulé · ${escapeHtml(x.n||'')}</span></div>`;
     const bad = x.gap !== null && x.gap < DOUBLE_COUNT_SEC*1000;
-    return `<div style="display:flex;gap:10px;${bad?'color:var(--danger);font-weight:600;':''}"><span style="width:62px;">${new Date(x.t).toLocaleTimeString('fr-FR')}</span><span style="width:70px;">${fmt(x.gap)}</span><span style="flex:1;">${escapeHtml(x.n||'')} · ${x.src==='auto'?'auto':'manuel'}${bad?' ⚠ doublon possible':''}</span></div>`;
+    return `<div style="display:flex;gap:10px;${bad?'color:var(--danger);font-weight:600;':''}"><span style="width:62px;">${new Date(x.t).toLocaleTimeString('fr-FR')}</span><span style="width:70px;">${fmt(x.gap)}</span><span style="flex:1;">${escapeHtml(x.n||'')} · ${x.src==='auto'?'auto':'manuel'}${x.raw && String(x.raw).toLowerCase() !== String(x.n||'').toLowerCase() ? ` <span style="color:var(--text-dim);font-weight:400;">(lu : ${escapeHtml(x.raw)})</span>` : ''}${bad?' ⚠ doublon possible':''}</span></div>`;
   }).join('');
   return `<details style="margin:10px 0;padding:8px 12px;font-size:12px;border:1px solid var(--border,#2d6d8c);border-radius:10px;">
     <summary style="cursor:pointer;">⏱ Intervalle entre comptages — ${counts.length} suivis · ${sus.length ? `<span style="color:var(--danger);">${sus.length} doublon(s) possible(s) (&lt; ${DOUBLE_COUNT_SEC} s)</span>` : '<span class="cm">aucun doublon</span>'} · médiane ${fmt(median)} · moyenne ${fmt(avg)}</summary>
@@ -3063,14 +3260,14 @@ function restoreLastPity(h){
 
 // Journal horodaté des comptages : sert à repérer les doublons (deux comptages à quelques secondes d'écart).
 const DOUBLE_COUNT_SEC = 3;       // en dessous : doublon probable
-function recordEncounterTime(h, p, src){
+function recordEncounterTime(h, p, src, raw){
   if(!Array.isArray(state.encounterLog)) state.encounterLog = [];
   const now = Date.now();
   // Écart mesuré PAR CHASSE (un compte/une zone = une chasse) : alterner entre deux comptes ne déclenche pas d'alerte.
   let prev = null;
   for(let i = state.encounterLog.length - 1; i >= 0; i--){ if(state.encounterLog[i].h === h.id){ prev = state.encounterLog[i]; break; } }
   const gapMs = prev && !prev.undo ? now - prev.t : null;
-  state.encounterLog.push({ t: now, h: h.id, p: p.id, n: p.name, src, gap: gapMs });
+  state.encounterLog.push({ t: now, h: h.id, p: p.id, n: p.name, src, gap: gapMs, raw: raw || undefined });
   if(state.encounterLog.length > 3000) state.encounterLog.splice(0, state.encounterLog.length - 3000);
   if(gapMs !== null && gapMs < DOUBLE_COUNT_SEC*1000){
     showToast(`⚠ Comptage ${(gapMs/1000).toFixed(1)} s après le précédent — doublon possible`, ()=>undoLastEncounter(p.id));
@@ -3081,11 +3278,86 @@ function recordUndoTime(h, p){
   state.encounterLog.push({ t: Date.now(), h: h.id, p: p.id, n: p.name, undo: true });
 }
 
+// ---------- Repel trick ----------
+// Compte les repels utilisés avant de croiser un Pokémon : même logique que shiny / forme
+// (intervalle min / max / dernier, taux, moyenne), l'unité étant le repel au lieu de la rencontre.
+function repelSnapshot(){
+  state.repelHistory.push(JSON.parse(JSON.stringify(state.repelTracker)));
+  if(state.repelHistory.length > 300) state.repelHistory.shift();
+}
+function repelUse(){
+  repelSnapshot();
+  const t = state.repelTracker;
+  t.used = (Number(t.used)||0) + 1;
+  t.pityCurrent = (Number(t.pityCurrent)||0) + 1;
+  saveState(); render();
+}
+// Termine la série en cours : un Pokémon a été croisé après `pityCurrent` repels.
+function repelFound(auto){
+  const t = state.repelTracker;
+  if(!(t.pityCurrent > 0)){
+    if(!auto) showToast("Aucun repel utilisé depuis le dernier Pokémon — clique d'abord sur +1 repel", null);
+    return false;
+  }
+  repelSnapshot();
+  const n = t.pityCurrent;
+  registerGlobalHit(t);
+  if(auto) showToast(`Repel trick : Pokémon croisé après ${n} repel${n>1?'s':''}`, null);
+  if(!auto){ saveState(); render(); }
+  return true;
+}
+function repelUndo(){
+  if(!state.repelHistory.length){ showToast('Aucune action repel à annuler', null); return; }
+  state.repelTracker = state.repelHistory.pop();
+  saveState(); render();
+}
+function renderRepelBox(){
+  const t = state.repelTracker;
+  const el = id => document.getElementById(id);
+  if(!el('repelBox')) return;
+  el('repelUsedValue').innerHTML = `<span class="stat-pill stat-pill-value" id="repelUsedEdit" title="Cliquer pour corriger">${t.used}</span>`;
+  el('repelEncSub').innerHTML = `<span class="stat-pill stat-pill-inline" id="repelPityCurrentEdit" title="Cliquer pour corriger">${t.pityCurrent}</span> depuis le dernier`;
+  el('repelPitySub').innerHTML = `min <span class="stat-pill stat-pill-inline" id="repelPityMinEdit" title="Cliquer pour corriger">${t.pityHits ? t.pityMin : '—'}</span> · max <span class="stat-pill stat-pill-inline" id="repelPityMaxEdit" title="Cliquer pour corriger">${t.pityHits ? t.pityMax : '—'}</span>`;
+  el('repelLastSub').innerHTML = `dernier : <span class="stat-pill stat-pill-inline" id="repelPityLastEdit" title="Cliquer pour corriger">${t.pityHits ? t.pityLast : '—'}</span>`;
+  const done = Math.max(0, (Number(t.used)||0) - (Number(t.pityCurrent)||0));   // repels des séries terminées
+  el('repelRateSub').innerHTML = (t.total && done)
+    ? `<span class="stat-pill stat-pill-inline" id="repelFoundEdit" title="Cliquer pour corriger">${t.total}</span> croisés · taux ${((t.total / done) * 100).toFixed(2)}% · moyenne ${(done / t.total).toFixed(1)}`
+    : `<span class="stat-pill stat-pill-inline" id="repelFoundEdit" title="Cliquer pour corriger">${t.total}</span> croisés · taux — · moyenne —`;
+  const edit = (id, title, field, extra) => { const b = el(id); if(b) b.onclick = () => editStatValue(title, field(), v => { extra(v); saveState(); render(); }); };
+  edit('repelUsedEdit', 'Corriger le nombre de repels utilisés', () => t.used, v => { state.repelTracker.used = v; });
+  edit('repelPityCurrentEdit', 'Corriger "depuis le dernier" (repel)', () => t.pityCurrent, v => { state.repelTracker.pityCurrent = v; });
+  edit('repelPityMinEdit', 'Corriger le minimum (repel)', () => t.pityHits ? t.pityMin : 0, v => { state.repelTracker.pityMin = v; if(!state.repelTracker.pityHits) state.repelTracker.pityHits = 1; });
+  edit('repelPityMaxEdit', 'Corriger le maximum (repel)', () => t.pityHits ? t.pityMax : 0, v => { state.repelTracker.pityMax = v; if(!state.repelTracker.pityHits) state.repelTracker.pityHits = 1; });
+  edit('repelPityLastEdit', 'Corriger le dernier intervalle (repel)', () => t.pityHits ? t.pityLast : 0, v => { state.repelTracker.pityLast = v; if(!state.repelTracker.pityHits) state.repelTracker.pityHits = 1; });
+  edit('repelFoundEdit', 'Corriger le nombre de Pokémon croisés (repel)', () => t.total, v => { state.repelTracker.total = v; });
+  el('repelUseBtn').onclick = repelUse;
+  el('repelFoundBtn').onclick = () => repelFound(false);
+  const undoBtn = el('repelUndoBtn'); undoBtn.onclick = repelUndo; undoBtn.disabled = !state.repelHistory.length;
+  const link = el('repelAutoLinkToggle');
+  link.checked = state.repelAutoLink !== false;
+  link.onchange = () => { state.repelAutoLink = link.checked; saveState(); };
+}
+// Une rencontre vient d'être comptée par le tracker : si des repels ont été utilisés depuis la dernière, la série se termine.
+// Le repel « en cours » (pas encore signalé « Repel Expired ») est compté à la volée quand un Pokémon est croisé
+// pendant sa durée ; le « Repel Expired » qui suit ne le recompte pas.
+let repelActiveConsumed = false;
+function repelOnEncounterCounted(){
+  if(state.repelAutoLink === false) return;
+  const t = state.repelTracker;
+  if(autoDetectOn && repelRegion && !repelActiveConsumed && !(t.pityCurrent > 0)){
+    t.used = (Number(t.used)||0) + 1;
+    t.pityCurrent = 1;
+    repelActiveConsumed = true;
+  }
+  repelFound(true);
+}
+
 async function logEncounter(){
   const h = activeHunt();
   const p = activePokemon();
   if(!h || !p) return;
   recordEncounterTime(h, p, 'manuel');
+  repelOnEncounterCounted();
   registerPityEncounter(h, p);
   bumpGlobalPity();
   h.total++;
@@ -3097,12 +3369,13 @@ async function logEncounter(){
   await render();
 }
 
-async function logEncounterByPokemon(pId) {
+async function logEncounterByPokemon(pId, rawText) {
   const h = activeHunt();
   if(!h) return;
   const p = h.pokemon.find(x => x.id === pId);
   if(!p) return;
-  recordEncounterTime(h, p, 'auto');
+  recordEncounterTime(h, p, 'auto', rawText);
+  repelOnEncounterCounted();
   registerPityEncounter(h, p);
   bumpGlobalPity();
   h.total++;
@@ -3281,6 +3554,7 @@ async function render(){
   if(!loaded) return;
 
   const st = state.shinyTracker, ft = state.formTracker;
+  renderRepelBox();
 
   document.getElementById('shinyTotalValue').innerHTML =
     `<span class="stat-pill stat-pill-value" id="shinyTotalEdit" title="Cliquer pour corriger">${st.total}</span>`;
@@ -3735,11 +4009,16 @@ async function render(){
       </div>
       <div class="capture-row">
         <button class="act" id="captureToggleBtn">${mediaStream ? 'Arrêter le partage' : 'Partager mon écran'}</button>
-        <label class="switch" id="autoSwitchWrap" style="${mediaStream && region ? '' : 'opacity:.4;pointer-events:none;'}">
+        <label class="switch" id="autoSwitchWrap" style="${mediaStream && (region || repelRegion) ? '' : 'opacity:.4;pointer-events:none;'}">
           <input type="checkbox" id="autoSwitch" ${autoDetectOn ? 'checked' : ''}>
           <span class="track"></span>
           détection OCR automatique
         </label>
+        <div class="zoom-ctrl" id="repelZoneWrap" title="Trace une 2e zone sur la petite fenêtre qui propose de réactiver un repel : chaque fenêtre détectée compte +1 repel" style="${mediaStream ? '' : 'opacity:.4;pointer-events:none;'}">
+          <button class="act" id="repelZoneBtn" style="font-size:11px;padding:4px 9px;">🧪 Zone repel${repelRegion ? ' ✓' : ''}</button>
+          ${repelRegion ? '<button class="act" id="repelZoneClearBtn" title="Supprimer la zone repel" style="font-size:11px;padding:4px 8px;">✕</button>' : ''}
+          <input type="text" id="repelKeywordInput" value="${escapeHtml(repelKeyword)}" title="Mot lu dans le message repel (par défaut : expired, pour « Repel Expired »)" style="width:64px;font-size:11px;padding:3px 6px;">
+        </div>
         <div class="zoom-ctrl" id="zoomCtrlWrap" title="Zoomer l'aperçu pour tracer un encadré plus précis" style="${mediaStream ? '' : 'opacity:.4;pointer-events:none;'}">
           <button class="act" id="zoomOutBtn" style="font-size:11px;padding:4px 9px;" ${captureZoom<=CAPTURE_ZOOM_MIN ? 'disabled' : ''}>−</button>
           <span class="zoom-ctrl-value" id="zoomCtrlValue">${Math.round(captureZoom*100)}%</span>
@@ -3930,12 +4209,30 @@ function startCapturePump(){
 
   const loop = async()=>{
     while(capturePumpRunning){
-      if(autoDetectOn && region && !ocrBusy && performance.now() >= nextOcrAt){
+      if(autoDetectOn && region && battleLocked){
+        if(performance.now() >= nextBattleSampleAt){ nextBattleSampleAt = performance.now() + 250; sampleBattlePresence(); }   // cadence fixe, indépendante du tick rapide du repel
+      } else if(autoDetectOn && region && !ocrBusy && performance.now() >= nextOcrAt){
         nextOcrAt = performance.now() + 1800;
         const canvas = captureOcrCanvas();
         if(canvas) await scanEncounterCanvas(canvas);
       }
-      await new Promise(r=>setTimeout(r,250));
+      // Fenêtre repel : surveillée en parallèle, sans gêner la détection des combats.
+      if(autoDetectOn && repelRegion){
+        if(repelLocked) sampleRepelPresence();
+        else if(!ocrBusy && performance.now() >= nextRepelOcrAt){
+          nextRepelOcrAt = performance.now() + 250;
+          // Pré-test ultra léger : on ne lance l'OCR que si la zone a changé depuis la dernière lecture (un message vient d'apparaître).
+          const cs = captureHeaderSignature(repelRegion);
+          const csChanged = !!cs && (!repelLastScanSig || sigChangedFraction(repelLastScanSig, cs) > 0.02);
+          if(csChanged) repelScanTries = 0;
+          if(cs && (csChanged || repelScanTries < 3)){      // 3 lectures max si le message reste affiché sans être reconnu
+            repelLastScanSig = cs; repelScanTries++;
+            const rc = captureRepelCanvas();
+            if(rc) await scanRepelCanvas(rc);
+          }
+        }
+      }
+      await new Promise(r=>setTimeout(r, (autoDetectOn && repelRegion) ? 100 : 250));   // tick rapide quand la zone repel est active
     }
   };
   capturePumpPromise = loop();
@@ -4040,7 +4337,7 @@ function drawOverlay(){
     const sy = vr.top + selStart.y*vr.height;
     const cx = vr.left + overlay._curr.x*vr.width;
     const cy = vr.top + overlay._curr.y*vr.height;
-    ctx.strokeStyle = '#569cd6';
+    ctx.strokeStyle = selectRepelMode ? '#ff9f43' : '#569cd6';
     ctx.lineWidth = 2;
     ctx.strokeRect(Math.min(sx,cx),Math.min(sy,cy),Math.abs(cx-sx),Math.abs(cy-sy));
   }
@@ -4100,8 +4397,21 @@ function setupOverlay(){
       const end=toRelPoint(e, ov, vid);
       const x=Math.min(selStart.x,end.x), y=Math.min(selStart.y,end.y);
       const w=Math.abs(end.x-selStart.x), h=Math.abs(end.y-selStart.y);
+      if(selectRepelMode){
+        selectRepelMode = false;
+        if(w>0.01 && h>0.01){
+          repelRegion = {x,y,w,h};
+          unlockRepel(); nextRepelOcrAt = 0;
+          try{ localStorage.setItem('ht-repel-region', JSON.stringify(repelRegion)); }catch(e){}
+          showToast('Zone repel enregistrée — active la détection OCR automatique', null);
+          setTimeout(()=>render(), 0);
+        }
+        drawOverlay();
+        return;
+      }
       if(w>0.02 && h>0.02){
         region={x,y,w,h};
+        battleLocked=false; battleRefSig=null; battleGoneCount=0; battleCounted=false;
         try{ localStorage.setItem('ht-capture-region', JSON.stringify(region)); }catch(e){}
         baselineHash=null;
         // Zone tracée : on agrandit automatiquement l'aperçu dessus pour la voir en grand.
@@ -4141,7 +4451,7 @@ function extractWildName(text){
   const n = normalizeText(raw);
   const m = n.match(/\bwild\b\s+([a-z0-9'♀♂ -]{2,})/i);
   if(!m) return null;
-  return m[1].replace(/\b(vs|v5|v|s)\b.*$/i,'').trim();
+  return m[1].replace(/\b(vs|v5|v|s)\b.*$/i,'').replace(/[-\s]+$/,'').trim();
 }
 
 function findConfiguredPokemon(name){
@@ -4274,6 +4584,7 @@ async function scanEncounterCanvas(canvas){
   ocrBusy=true;
   try{
     const worker=await initOcr();
+    await worker.setParameters({ tessedit_pageseg_mode:'7' });
     const result=await worker.recognize(canvas);
     const text=cleanOcrText(result.data?.text || '');
     lastOcrText=text;
@@ -4293,16 +4604,29 @@ async function scanEncounterCanvas(canvas){
         if(resultBox) resultBox.innerHTML=`<div class="raw">OCR : ${escapeHtml(text || '(aucun texte)')}</div>`;
       }
 
-      if(p && (p.id!==lastDetectedPokemonId || wildName!==lastDetectedName) && Date.now()>=cooldownUntil){
+      if(p){ ocrMissCount = 0; } else { noteOcrMiss(); }
+      // Même Pokémon déjà compté dans ce combat -> rien (le texte OCR exact peut varier d'une lecture à l'autre).
+      // UN comptage par combat : même si l'OCR hésite entre deux noms (Torchic / Torchlc...), le combat déjà compté ne l'est plus.
+      let isNewBattle = !!p && !battleCounted;
+      if(p && battleCounted){
+        if(p.id === lastDetectedPokemonId){ otherSeenId = null; otherSeenCount = 0; }
+        else {
+          otherSeenCount = (otherSeenId === p.id) ? otherSeenCount + 1 : 1;
+          otherSeenId = p.id;
+          if(otherSeenCount >= 2) isNewBattle = true;
+        }
+      }
+      if(p && isNewBattle && Date.now()>=cooldownUntil){
+        battleCounted=true; otherSeenId = null; otherSeenCount = 0;
         lastDetectedPokemonId=p.id;
         lastDetectedName=wildName;
-        await logEncounterByPokemon(p.id);
+        lockBattle(p.name);               // empreinte de l'en-tête prise AVANT le rendu (qui recrée l'élément vidéo)
+        await logEncounterByPokemon(p.id, wildName);
         showToast(`Wild ${p.name} détecté — +1`,()=>undoLastEncounter(p.id));
-        cooldownUntil=Date.now()+2500;
+        cooldownUntil=Date.now()+4000;
       }
     }else{
-      lastDetectedPokemonId=null;
-      lastDetectedName=null;
+      noteOcrMiss();
       if(st) st.textContent=`OCR : ${text || '(aucun texte — vérifie la zone)'}`;
       if(resultBox) resultBox.innerHTML=`<div class="raw">OCR : ${escapeHtml(text || '(aucun texte)')}</div>`;
     }
@@ -4331,10 +4655,14 @@ async function undoLastEncounter(pId){
 }
 
 function startAutoDetect(){
-  if(!region){showToast("Calibre d'abord la zone contenant 'Wild + Pokémon'",null);autoDetectOn=false;return;}
+  if(!region && !repelRegion){showToast("Calibre d'abord la zone contenant 'Wild + Pokémon'",null);autoDetectOn=false;return;}
   clearInterval(detectTimer);
   lastDetectedPokemonId=null;
   lastDetectedName=null;
+  ocrMissCount=0;
+  battleCounted=false;
+  battleLocked=false; battleRefSig=null; battleGoneCount=0;
+  unlockRepel(); nextRepelOcrAt=0;
   nextOcrAt=0;
   if(!capturePumpRunning) startCapturePump();
 }
@@ -4345,6 +4673,9 @@ function stopAutoDetect(){
   ocrBusy=false;
   lastDetectedPokemonId=null;
   lastDetectedName=null;
+  ocrMissCount=0;
+  battleCounted=false;
+  battleLocked=false; battleRefSig=null; battleGoneCount=0;
   nextOcrAt=0;
 }
 
@@ -4352,6 +4683,10 @@ window.addEventListener('keydown', e=>{
   if(e.target.tagName==='INPUT' || e.target.tagName==='SELECT') return;
   if(e.repeat) return;   // touche maintenue = répétition automatique : ne compte qu'une fois
   if(e.key==='e' || e.key==='E') logEncounter();
+  // Repel trick : R = +1 repel, P = Pokémon croisé (page Hunt Tracker, sans Ctrl/Alt/Cmd pour ne pas gêner Ctrl+R).
+  if(e.ctrlKey || e.metaKey || e.altKey || currentAppPage !== 'hunt') return;
+  if(e.key==='r' || e.key==='R') repelUse();
+  else if(e.key==='p' || e.key==='P') repelFound(false);
 });
 
 function setupEventListeners(h){
@@ -4407,6 +4742,31 @@ function setupEventListeners(h){
     zoomResetBtn.addEventListener('click', ()=>{
       setCaptureZoom(1);
       render();
+    });
+  }
+  const repelZoneBtn = document.getElementById('repelZoneBtn');
+  if(repelZoneBtn){
+    repelZoneBtn.addEventListener('click', ()=>{
+      selectRepelMode = !selectRepelMode;
+      repelZoneBtn.textContent = selectRepelMode ? '🧪 trace la zone sur l\'aperçu…' : '🧪 Zone repel' + (repelRegion ? ' ✓' : '');
+      const st = document.getElementById('captureStatus');
+      if(st && selectRepelMode) st.textContent = 'trace maintenant un rectangle autour de la fenêtre « réactiver le repel »';
+    });
+  }
+  const repelZoneClearBtn = document.getElementById('repelZoneClearBtn');
+  if(repelZoneClearBtn){
+    repelZoneClearBtn.addEventListener('click', ()=>{
+      repelRegion = null; unlockRepel(); selectRepelMode = false;
+      try{ localStorage.removeItem('ht-repel-region'); }catch(e){}
+      render();
+    });
+  }
+  const repelKeywordInput = document.getElementById('repelKeywordInput');
+  if(repelKeywordInput){
+    repelKeywordInput.addEventListener('change', ()=>{
+      repelKeyword = repelKeywordInput.value.trim() || 'expired';
+      repelKeywordInput.value = repelKeyword;
+      try{ localStorage.setItem('ht-repel-keyword', repelKeyword); }catch(e){}
     });
   }
   const zoomAutoBtn = document.getElementById('zoomAutoBtn');
@@ -11547,6 +11907,12 @@ const TRANSLATIONS_FR_EN = {
   "+ nouvelle chasse": "+ new hunt",
   "Nouvelle chasse": "New hunt",
   "form alternative": "alternate form",
+  "repel trick": "repel trick",
+  "repels utilisés": "repels used",
+  "+1 repel": "+1 repel",
+  "Pokémon croisé": "Pokémon met",
+  " croisés": " met",
+  "Rencontre comptée = Pokémon croisé": "Counted encounter = Pokémon met",
   "Form Alternative": "Alternate Form",
   "Événement en cours": "Event active",
   "Zoomer l'aperçu pour tracer un encadré plus précis": "Zoom the preview to draw a more precise frame",
