@@ -2779,7 +2779,9 @@ function normalizeState(){
     pityMin: Number(t && t.pityMin) || 0,
     pityMax: Number(t && t.pityMax) || 0,
     pityLast: Number(t && t.pityLast) || 0,
-    pityHits: Number(t && t.pityHits) || 0
+    pityHits: Number(t && t.pityHits) || 0,
+    // Rencontres propres à une forme (absent sur les anciennes sauvegardes et le shiny)
+    ...(t && Number.isFinite(t.encounters) ? { encounters: t.encounters } : {})
   });
   state.shinyTracker = normTracker(state.shinyTracker);
   {
@@ -3387,6 +3389,24 @@ async function logEncounterByPokemon(pId, rawText) {
   await render();
 }
 
+// Nombre de rencontres comptées pour la forme sélectionnée uniquement (sert au taux
+// et à la moyenne). Anciennes sauvegardes : reconstitué à partir des intervalles passés.
+function ensureFormEncounters(){
+  const t = state.formTracker;
+  if(Number.isFinite(t.encounters)) return t;
+  const hits = Number(t.pityHits) || 0;
+  const intervals = (state.formHistory || [])
+    .map(e => Number(e && e.tracker && e.tracker.pityCurrent) || 0)
+    .filter(n => n > 0);
+  let past = 0;
+  if(intervals.length === hits) past = intervals.reduce((a,b) => a+b, 0);
+  else if(hits === 1) past = t.pityLast;
+  else if(hits === 2) past = t.pityMin + t.pityMax;
+  else if(hits >= 3) past = t.pityMin + t.pityMax + t.pityLast + (hits-3) * Math.round((t.pityMin + t.pityMax) / 2);
+  t.encounters = past + (Number(t.pityCurrent) || 0);
+  return t;
+}
+
 function bumpGlobalPity(){
   const h = activeHunt();
   state.shinyTracker.pityCurrent = (Number(state.shinyTracker.pityCurrent)||0) + 1;
@@ -3394,6 +3414,7 @@ function bumpGlobalPity(){
   // est effectivement en cours (case "Événement en cours" cochée) : sinon,
   // chaque rencontre incrémenterait à tort un pity qui ne correspond à rien.
   if(state.formEventActive){
+    ensureFormEncounters().encounters++;
     state.formTracker.pityCurrent = (Number(state.formTracker.pityCurrent)||0) + 1;
   }
   // Idem, mais par Pokémon : h.formCycle pointe déjà vers la forme active
@@ -3419,6 +3440,7 @@ function unbumpGlobalPity(){
   const h = activeHunt();
   state.shinyTracker.pityCurrent = Math.max(0, (Number(state.shinyTracker.pityCurrent)||0) - 1);
   if(state.formEventActive){
+    ensureFormEncounters().encounters = Math.max(0, state.formTracker.encounters - 1);
     state.formTracker.pityCurrent = Math.max(0, (Number(state.formTracker.pityCurrent)||0) - 1);
   }
   if(h){
@@ -3553,7 +3575,7 @@ function pokemonEncounterRate(h, p){
 async function render(){
   if(!loaded) return;
 
-  const st = state.shinyTracker, ft = state.formTracker;
+  const st = state.shinyTracker, ft = ensureFormEncounters();
   renderRepelBox();
 
   document.getElementById('shinyTotalValue').innerHTML =
@@ -3587,9 +3609,13 @@ async function render(){
     `min <span class="stat-pill stat-pill-inline" id="formPityMinEdit" title="Cliquer pour corriger">${ft.pityHits ? ft.pityMin : '—'}</span> · max <span class="stat-pill stat-pill-inline" id="formPityMaxEdit" title="Cliquer pour corriger">${ft.pityHits ? ft.pityMax : '—'}</span>`;
   document.getElementById('formLastSub').innerHTML =
     `dernier : <span class="stat-pill stat-pill-inline" id="formPityLastEdit" title="Cliquer pour corriger">${ft.pityHits ? ft.pityLast : '—'}</span>`;
-  document.getElementById('formRateSub').textContent = ft.total && state.grandTotal
-    ? `taux ${((ft.total / state.grandTotal) * 100).toFixed(2)}% · moyenne ${(state.grandTotal / ft.total).toFixed(1)}`
+  const formRateSub = document.getElementById('formRateSub');
+  formRateSub.textContent = ft.total && ft.encounters
+    ? `taux ${((ft.total / ft.encounters) * 100).toFixed(2)}% · moyenne ${(ft.encounters / ft.total).toFixed(1)}`
     : 'taux — · moyenne —';
+  formRateSub.title = `${ft.encounters} rencontres pour ${state.formShape} — cliquer pour corriger`;
+  formRateSub.style.cursor = 'pointer';
+  formRateSub.onclick = () => editStatValue(`Corriger les rencontres (${state.formShape})`, ft.encounters, (v)=>{ state.formTracker.encounters = v; saveState(); render(); });
 
   document.getElementById('formTotalEdit').onclick = () => editStatValue('Corriger le total forme alternative', ft.total, (v)=>{ state.formTracker.total = v; saveState(); render(); });
   document.getElementById('formPityCurrentEdit').onclick = () => editStatValue('Corriger "depuis la dernière" (forme)', ft.pityCurrent, (v)=>{ state.formTracker.pityCurrent = v; saveState(); render(); });
@@ -5416,7 +5442,7 @@ function markFormFound(p){
     showToast(`${p.name} ne possède pas la forme ${capturedShape} — case décochée`, null);
     return;
   }
-  const before = JSON.parse(JSON.stringify(state.formTracker));
+  const before = JSON.parse(JSON.stringify(ensureFormEncounters()));
   const beforeCycle = JSON.parse(JSON.stringify(h.formCycles[capturedShape]));
   const entry = { tracker: before, cycle: beforeCycle, huntId: h.id };
   state.formHistory.push(entry);
@@ -5482,6 +5508,7 @@ async function removePokemon(p){
     h.total = Math.max(0, h.total - oldTotal);
     state.grandTotal = Math.max(0, state.grandTotal - oldTotal);
     state.shinyTracker.pityCurrent = Math.max(0, state.shinyTracker.pityCurrent - oldTotal);
+    ensureFormEncounters().encounters = Math.max(0, state.formTracker.encounters - Math.min(oldTotal, state.formTracker.pityCurrent));
     state.formTracker.pityCurrent = Math.max(0, state.formTracker.pityCurrent - oldTotal);
     h.pokemon.forEach(pokemon => {
       h.shinyCycle.pokemonPity[pokemon.id] = Math.max(0, (Number(h.shinyCycle.pokemonPity[pokemon.id])||0) - oldTotal);
@@ -5511,11 +5538,13 @@ function resetPokemon(p){
   const h = activeHunt();
   const oldTotal = p.total || 0;
   const old = { total: p.total, haTotal: p.haTotal, sinceShiny: p.sinceShiny, sinceForm: p.sinceForm, pityCurrent: p.pityCurrent };
-  
+  let removedFormEnc = 0;
   if(h && oldTotal > 0){
     h.total = Math.max(0, h.total - oldTotal);
     state.grandTotal = Math.max(0, state.grandTotal - oldTotal);
     state.shinyTracker.pityCurrent = Math.max(0, state.shinyTracker.pityCurrent - oldTotal);
+    removedFormEnc = Math.min(oldTotal, state.formTracker.pityCurrent, ensureFormEncounters().encounters);
+    state.formTracker.encounters -= removedFormEnc;
     state.formTracker.pityCurrent = Math.max(0, state.formTracker.pityCurrent - oldTotal);
     h.pokemon.forEach(pokemon => {
       h.shinyCycle.pokemonPity[pokemon.id] = Math.max(0, (Number(h.shinyCycle.pokemonPity[pokemon.id])||0) - oldTotal);
@@ -5542,6 +5571,7 @@ function resetPokemon(p){
       h.total += oldTotal;
       state.grandTotal += oldTotal;
       state.shinyTracker.pityCurrent += oldTotal;
+      ensureFormEncounters().encounters += removedFormEnc;
       state.formTracker.pityCurrent += oldTotal;
       h.pokemon.forEach(pokemon => {
         h.shinyCycle.pokemonPity[pokemon.id] = (Number(h.shinyCycle.pokemonPity[pokemon.id])||0) + oldTotal;
